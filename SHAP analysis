@@ -1,0 +1,341 @@
+import os
+os.environ["LOKY_MAX_CPU_COUNT"] = "4"
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+import shap
+import torch
+import torch.nn as nn
+from torch.utils.data import TensorDataset, DataLoader
+
+from rdkit import Chem
+from rdkit.Chem import AllChem, Descriptors, Lipinski, rdMolDescriptors, MACCSkeys
+from rdkit.Chem.MolStandardize import rdMolStandardize
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import RobustScaler
+
+# ==============================================================================
+# 1. CONFIGURATION
+# ==============================================================================
+CURATED_CSV = "CHEMBL335_curated_dataset.csv"
+CANDIDATE_CSV = "CHEMBL335_candidate_predictions.csv"
+
+OUT_GLOBAL_SHAP_CSV = "CHEMBL335_dnn_global_shap_top15.csv"
+OUT_LOCAL_SHAP_CSV = "CHEMBL335_dnn_candidate_local_shap.csv"
+OUT_FIG_PNG = "CHEMBL335_dnn_shap_analysis.png"
+
+EPOCHS = 120
+BATCH_SIZE = 64
+PATIENCE = 15
+BG_SAMPLES = 250
+SEED = 42
+
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+
+desc_names = [
+    "MolWt", "HeavyAtomCount", "MolLogP", "TPSA", "NumHDonors",
+    "NumHAcceptors", "NumRotatableBonds", "RingCount",
+    "NumAromaticRings", "NumAliphaticRings", "FractionCSP3"
+]
+
+CANDIDATE_ORDER = [537293, 575528, 795253, 6896117]
+FALLBACK_CANDIDATES = [
+    {"CID": 537293, "Role": "Candidate", "canonical_smiles": "CC12CCC3c4ccccc4CCC3C1CCC2O"},
+    {"CID": 575528, "Role": "Candidate", "canonical_smiles": "O=S(=O)(Oc1cc(C2CC2)cc(C2CC2)c1)C(F)(F)F"},
+    {"CID": 795253, "Role": "Candidate", "canonical_smiles": "COc1ccccc1CNS(=O)(=O)c1ccc(C)cc1"},
+    {"CID": 6896117, "Role": "Candidate", "canonical_smiles": "CCOc1ccccc1/C=N/NS(=O)(=O)c1ccc(C)cc1"},
+]
+
+# ==============================================================================
+# 2. LOAD CURATED DATASET & EXACT LEAK-FREE SPLIT / SCALING
+# ==============================================================================
+if not os.path.exists(CURATED_CSV):
+    raise FileNotFoundError(f"'{CURATED_CSV}' not found. Run new1.py first.")
+
+df = pd.read_csv(CURATED_CSV)
+fp_cols = [c for c in df.columns if c.startswith("MorganC2_") or c.startswith("MACCS_")]
+feature_names = desc_names + fp_cols
+
+X_desc_all = df[desc_names].to_numpy(dtype=np.float32)
+X_fp_all = df[fp_cols].to_numpy(dtype=np.float32)
+y_all = df["pIC50"].to_numpy(dtype=np.float32)
+
+bins_all = pd.qcut(y_all, q=10, labels=False, duplicates="drop")
+idx_all = np.arange(len(df))
+idx_tr_val, idx_test = train_test_split(
+    idx_all, test_size=0.20, random_state=SEED, stratify=bins_all
+)
+
+scaler = RobustScaler()
+X_desc_tr_val = scaler.fit_transform(X_desc_all[idx_tr_val])
+X_desc_test = scaler.transform(X_desc_all[idx_test])
+
+X_tr_val = np.hstack([X_desc_tr_val, X_fp_all[idx_tr_val]])
+X_test = np.hstack([X_desc_test, X_fp_all[idx_test]])
+
+y_tr_val = y_all[idx_tr_val]
+
+bins_tv = pd.qcut(y_tr_val, q=10, labels=False, duplicates="drop")
+X_tr, X_va, y_tr, y_va = train_test_split(
+    X_tr_val, y_tr_val, test_size=0.15, random_state=SEED, stratify=bins_tv
+)
+
+# ==============================================================================
+# 3. DEFINE & TRAIN CURRENT PYTORCH DNN (1202 -> 1024 -> 512 -> 128 -> 1)
+# ==============================================================================
+class PTP1BFinestDNN(nn.Module):
+    def __init__(self, in_dim: int):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, 1024),
+            nn.BatchNorm1d(1024),
+            nn.SiLU(),
+            nn.Dropout(0.35),
+            nn.Linear(1024, 512),
+            nn.BatchNorm1d(512),
+            nn.SiLU(),
+            nn.Dropout(0.30),
+            nn.Linear(512, 128),
+            nn.SiLU(),
+            nn.Linear(128, 1)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x).squeeze(-1)
+
+
+class ShapModelWrapper(nn.Module):
+    def __init__(self, base_model: nn.Module):
+        super().__init__()
+        self.base_model = base_model
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.base_model(x)
+        return out.unsqueeze(-1) if out.ndim == 1 else out
+
+
+def extract_2d_shap(raw_shap):
+    if isinstance(raw_shap, list):
+        raw_shap = raw_shap[0]
+    arr = np.asarray(raw_shap)
+    if arr.ndim == 3:
+        arr = arr[..., 0]
+    return arr
+
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+model = PTP1BFinestDNN(X_tr_val.shape[1]).to(device)
+
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=2e-3)
+scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+    optimizer, mode="min", factor=0.5, patience=6
+)
+criterion = nn.HuberLoss(delta=1.0)
+
+train_loader = DataLoader(
+    TensorDataset(torch.tensor(X_tr), torch.tensor(y_tr)),
+    batch_size=BATCH_SIZE,
+    shuffle=True
+)
+X_va_t = torch.tensor(X_va, dtype=torch.float32).to(device)
+y_va_t = torch.tensor(y_va, dtype=torch.float32).to(device)
+
+best_val_loss = float("inf")
+best_weights = None
+best_epoch = 0
+wait = 0
+
+for epoch in range(1, EPOCHS + 1):
+    model.train()
+    for bx, by in train_loader:
+        bx, by = bx.to(device), by.to(device)
+        optimizer.zero_grad()
+        loss = criterion(model(bx), by)
+        loss.backward()
+        optimizer.step()
+
+    model.eval()
+    with torch.no_grad():
+        val_loss = float(criterion(model(X_va_t), y_va_t).item())
+    scheduler.step(val_loss)
+
+    if val_loss < best_val_loss - 1e-4:
+        best_val_loss = val_loss
+        best_epoch = epoch
+        best_weights = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+        wait = 0
+    else:
+        wait += 1
+        if wait >= PATIENCE:
+            break
+
+if best_weights is not None:
+    model.load_state_dict({k: v.to(device) for k, v in best_weights.items()})
+model.eval()
+
+# ==============================================================================
+# 4. COMPUTE GLOBAL & LOCAL SHAP VALUES FOR PYTORCH DNN
+# ==============================================================================
+rng = np.random.default_rng(SEED)
+bg_idx = rng.choice(len(X_tr), size=min(BG_SAMPLES, len(X_tr)), replace=False)
+bg_tensor = torch.tensor(X_tr[bg_idx], dtype=torch.float32).to(device)
+test_tensor = torch.tensor(X_test, dtype=torch.float32).to(device)
+
+shap_model = ShapModelWrapper(model).to(device).eval()
+explainer = shap.GradientExplainer(shap_model, bg_tensor)
+test_shap_values = extract_2d_shap(explainer.shap_values(test_tensor))
+
+mean_abs_shap = np.mean(np.abs(test_shap_values), axis=0)
+global_shap_df = (
+    pd.DataFrame({
+        "Feature": feature_names,
+        "Mean_Abs_SHAP": mean_abs_shap,
+        "Mean_SHAP": np.mean(test_shap_values, axis=0),
+    })
+    .sort_values(by="Mean_Abs_SHAP", ascending=False)
+    .reset_index(drop=True)
+)
+global_shap_df.head(15).to_csv(OUT_GLOBAL_SHAP_CSV, index=False)
+
+print("=== Top 15 Global SHAP Features (Current PyTorch DNN, Held-Out Test) ===")
+print(global_shap_df.head(15).to_string(index=False))
+
+# Featurize candidates identically to new1.py
+lfc = rdMolStandardize.LargestFragmentChooser()
+uncharger = rdMolStandardize.Uncharger()
+morgan_bits = [c for c in fp_cols if c.startswith("MorganC2_")]
+maccs_bits = [c for c in fp_cols if c.startswith("MACCS_")]
+
+def featurize_candidate(smiles: str) -> np.ndarray:
+    mol = Chem.MolFromSmiles(str(smiles))
+    if mol is None:
+        raise ValueError(f"Invalid SMILES: {smiles}")
+    mol = uncharger.uncharge(lfc.choose(mol))
+
+    desc_vals = np.array([[
+        Descriptors.MolWt(mol),
+        rdMolDescriptors.CalcNumHeavyAtoms(mol),
+        Descriptors.MolLogP(mol),
+        rdMolDescriptors.CalcTPSA(mol),
+        Lipinski.NumHDonors(mol),
+        Lipinski.NumHAcceptors(mol),
+        rdMolDescriptors.CalcNumRotatableBonds(mol),
+        rdMolDescriptors.CalcNumRings(mol),
+        rdMolDescriptors.CalcNumAromaticRings(mol),
+        rdMolDescriptors.CalcNumAliphaticRings(mol),
+        rdMolDescriptors.CalcFractionCSP3(mol),
+    ]], dtype=np.float32)
+
+    desc_scaled = scaler.transform(desc_vals)
+
+    m_fp = AllChem.GetHashedMorganFingerprint(mol, radius=2, nBits=len(morgan_bits))
+    m_arr = np.zeros(len(morgan_bits), dtype=np.float32)
+    for idx_b, val_b in m_fp.GetNonzeroElements().items():
+        m_arr[idx_b % len(morgan_bits)] += float(val_b)
+
+    mac_fp = MACCSkeys.GenMACCSKeys(mol)
+    mac_arr = np.zeros(len(maccs_bits), dtype=np.float32)
+    for idx_b in mac_fp.GetOnBits():
+        if idx_b < len(maccs_bits):
+            mac_arr[idx_b] = 1.0
+
+    return np.hstack([desc_scaled, np.hstack([m_arr, mac_arr])[None, :]])
+
+if os.path.exists(CANDIDATE_CSV):
+    cand_raw = pd.read_csv(CANDIDATE_CSV)
+    cand_raw = cand_raw[cand_raw["CID"].isin(CANDIDATE_ORDER)].copy()
+    cand_raw["order_key"] = cand_raw["CID"].map({c: i for i, c in enumerate(CANDIDATE_ORDER)})
+    cand_raw = cand_raw.sort_values("order_key")
+    cand_records = cand_raw.to_dict("records")
+else:
+    cand_records = FALLBACK_CANDIDATES
+
+cand_X = np.vstack([featurize_candidate(r["canonical_smiles"]) for r in cand_records])
+cand_tensor = torch.tensor(cand_X, dtype=torch.float32).to(device)
+cand_shap_values = extract_2d_shap(explainer.shap_values(cand_tensor))
+
+with torch.no_grad():
+    base_pred = float(model(bg_tensor).mean().item())
+    cand_dnn_preds = model(cand_tensor).cpu().numpy()
+
+local_rows = []
+for i, rec in enumerate(cand_records):
+    cid = int(rec["CID"])
+    s_vec = cand_shap_values[i]
+    top_pos_idx = int(np.argmax(s_vec))
+    top_neg_idx = int(np.argmin(s_vec))
+    local_rows.append({
+        "CID": cid,
+        "Baseline_DNN_pIC50": round(base_pred, 4),
+        "DNN_Pred_pIC50": round(float(cand_dnn_preds[i]), 4),
+        "Top_Positive_Feature": feature_names[top_pos_idx],
+        "Top_Positive_SHAP": round(float(s_vec[top_pos_idx]), 4),
+        "Top_Negative_Feature": feature_names[top_neg_idx],
+        "Top_Negative_SHAP": round(float(s_vec[top_neg_idx]), 4),
+    })
+
+local_df = pd.DataFrame(local_rows)
+local_df.to_csv(OUT_LOCAL_SHAP_CSV, index=False)
+print("\n=== Candidate Local SHAP Summary (Current PyTorch DNN) ===")
+print(local_df.to_string(index=False))
+
+# ==============================================================================
+# 5. PLOT 2-PANEL LIGHT-THEMED SHAP FIGURE (A: GLOBAL TOP 15, B: CANDIDATES)
+# ==============================================================================
+plt.style.use("default")
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 6.2), dpi=300)
+fig.patch.set_facecolor("white")
+
+# Panel A: Global SHAP Top 15
+top15 = global_shap_df.head(15).iloc[::-1]
+ax1.set_facecolor("white")
+ax1.barh(top15["Feature"], top15["Mean_Abs_SHAP"], color="#1f77b4", height=0.65)
+ax1.set_title("A. Global SHAP Feature Importance (Top 15)", fontsize=11, fontweight="bold", loc="left")
+ax1.set_xlabel("mean(|SHAP value|) on Held-Out Test Set", fontsize=10, fontweight="bold")
+ax1.set_xlim(0, top15["Mean_Abs_SHAP"].max() * 1.18)
+ax1.grid(axis="x", linestyle="--", alpha=0.35, color="#cccccc")
+ax1.spines["top"].set_visible(False)
+ax1.spines["right"].set_visible(False)
+
+# Panel B: Top driving local SHAP attributions across candidates
+top_global_feats = global_shap_df.head(8)["Feature"].tolist()
+feat_indices = [feature_names.index(f) for f in top_global_feats]
+
+ax2.set_facecolor("white")
+y_pos = np.arange(len(top_global_feats))
+bar_h = 0.8 / max(len(cand_records), 1)
+palette = ["#1b9e77", "#d95f02", "#7570b3", "#e7298a"]
+
+for idx_c, rec in enumerate(cand_records):
+    cid = int(rec["CID"])
+    vals = cand_shap_values[idx_c, feat_indices]
+    offset = (idx_c - (len(cand_records) - 1) / 2.0) * bar_h
+    ax2.barh(
+        y_pos + offset,
+        vals,
+        height=bar_h * 0.9,
+        color=palette[idx_c % len(palette)],
+        label=f"CID {cid} (DNN={cand_dnn_preds[idx_c]:.2f})"
+    )
+
+ax2.axvline(0.0, color="#333333", linewidth=1.0)
+ax2.set_yticks(y_pos)
+ax2.set_yticklabels(top_global_feats)
+ax2.invert_yaxis()
+ax2.set_title("B. Local SHAP Drivers Across Candidate Hits", fontsize=11, fontweight="bold", loc="left")
+ax2.set_xlabel("SHAP Value (Contribution to Predicted pIC50)", fontsize=10, fontweight="bold")
+ax2.grid(axis="x", linestyle="--", alpha=0.35, color="#cccccc")
+ax2.spines["top"].set_visible(False)
+ax2.spines["right"].set_visible(False)
+ax2.legend(frameon=True, facecolor="white", edgecolor="#dddddd", fontsize=8.5, loc="best")
+
+plt.tight_layout()
+plt.savefig(OUT_FIG_PNG, dpi=300, facecolor="white")
+plt.close(fig)
+print(f"\nSaved SHAP figure to '{OUT_FIG_PNG}'.")
