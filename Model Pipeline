@@ -1,0 +1,438 @@
+import os
+os.environ["LOKY_MAX_CPU_COUNT"] = "4"
+
+import json
+import time
+import warnings
+import urllib.parse
+import urllib.request
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+import torch
+import torch.nn as nn
+from torch.utils.data import TensorDataset, DataLoader
+
+from rdkit import Chem, RDLogger
+from rdkit.Chem import Descriptors, MACCSkeys, rdFingerprintGenerator
+from rdkit.Chem.MolStandardize import rdMolStandardize
+
+from sklearn.model_selection import train_test_split, KFold
+from sklearn.preprocessing import RobustScaler
+from sklearn.ensemble import RandomForestRegressor, HistGradientBoostingRegressor
+from sklearn.metrics import r2_score, mean_absolute_error, root_mean_squared_error
+
+RDLogger.DisableLog("rdApp.*")
+warnings.filterwarnings("ignore")
+
+try:
+    import lightgbm as lgb
+    HAS_LGB = True
+except ImportError:
+    HAS_LGB = False
+
+# ==============================================================================
+# 1. CONFIGURATION
+# ==============================================================================
+TARGET_CHEMBL_ID = "CHEMBL335"  # Human PTP1B (Homo sapiens, UniProt P18031)
+RAW_CSV = f"{TARGET_CHEMBL_ID}_raw.csv"
+CURATED_CSV = f"{TARGET_CHEMBL_ID}_curated_dataset.csv"
+PARITY_PNG = f"{TARGET_CHEMBL_ID}_Best_Train_Test_Parity.png"
+MODEL_OUT = f"{TARGET_CHEMBL_ID}_best_dnn.pth"
+
+MAX_IC50_SPREAD_NM = 1000.0  # Drop duplicates whose assays disagree by > 1000 nM
+PIC50_ACTIVE_CUTOFF = 6.0
+SEED = 42
+
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# ==============================================================================
+# 2. DOWNLOAD HUMAN PTP1B (CHEMBL335) DATA DIRECTLY FROM CHEMBL
+# ==============================================================================
+def fetch_chembl335_ic50(target_id: str = "CHEMBL335", page_size: int = 1000) -> pd.DataFrame:
+    base_url = "https://www.ebi.ac.uk/chembl/api/data/activity.json"
+    offset = 0
+    rows = []
+
+    while True:
+        query = urllib.parse.urlencode({
+            "target_chembl_id": target_id,
+            "standard_type": "IC50",
+            "standard_relation": "=",
+            "standard_units": "nM",
+            "limit": page_size,
+            "offset": offset,
+        })
+        full_url = f"{base_url}?{query}"
+        req = urllib.request.Request(full_url, headers={"Accept": "application/json"})
+
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            charset = resp.headers.get_content_charset() or "utf-8"
+            data = json.loads(resp.read().decode(charset))
+
+        activities = data.get("activities", [])
+        if not activities:
+            break
+
+        for act in activities:
+            if act.get("target_organism") not in (None, "Homo sapiens"):
+                continue
+            smi = act.get("canonical_smiles")
+            val = act.get("standard_value")
+            if smi and val is not None:
+                rows.append({
+                    "molecule_chembl_id": act.get("molecule_chembl_id"),
+                    "assay_chembl_id": act.get("assay_chembl_id"),
+                    "assay_type": act.get("assay_type"),
+                    "canonical_smiles": smi,
+                    "standard_value": val,
+                    "data_validity_comment": act.get("data_validity_comment"),
+                })
+
+        if not data.get("page_meta", {}).get("next"):
+            break
+        offset += page_size
+        time.sleep(0.15)
+
+    return pd.DataFrame(rows)
+
+if not os.path.exists(RAW_CSV):
+    print(f"[1/5] Downloading Human PTP1B ({TARGET_CHEMBL_ID}) IC50 records from ChEMBL...")
+    raw_df = fetch_chembl335_ic50(TARGET_CHEMBL_ID)
+    raw_df.to_csv(RAW_CSV, index=False)
+else:
+    print(f"[1/5] Loading existing raw download '{RAW_CSV}'...")
+    raw_df = pd.read_csv(RAW_CSV)
+
+print(f"      Raw records retrieved: {len(raw_df)}")
+
+# ==============================================================================
+# 3. STRICT CURATION, STANDARDIZATION & CONFLICT FILTERING
+# ==============================================================================
+print("[2/5] Curating structures & filtering duplicate assay conflicts (>1000 nM)...")
+df = raw_df.copy()
+df["standard_value"] = pd.to_numeric(df["standard_value"], errors="coerce")
+df = df[df["standard_value"].notna() & (df["standard_value"] > 0) & df["canonical_smiles"].notna()].copy()
+
+if "data_validity_comment" in df.columns:
+    df = df[df["data_validity_comment"].isna()].copy()
+
+df = df[(df["standard_value"] >= 0.01) & (df["standard_value"] <= 100000.0)].copy()
+
+largest_frag = rdMolStandardize.LargestFragmentChooser()
+uncharger = rdMolStandardize.Uncharger()
+
+clean_records = []
+for smi, ic50_nm in zip(df["canonical_smiles"], df["standard_value"]):
+    mol = Chem.MolFromSmiles(str(smi))
+    if mol is None:
+        continue
+    mol = largest_frag.choose(mol)
+    mol = uncharger.uncharge(mol)
+    can_smi = Chem.MolToSmiles(mol, canonical=True)
+    clean_records.append((can_smi, float(ic50_nm), mol))
+
+clean_df = pd.DataFrame(clean_records, columns=["canonical_smiles", "ic50_nm", "mol"])
+
+agg_df = (
+    clean_df.groupby("canonical_smiles", as_index=False)
+    .agg(
+        ic50_min=("ic50_nm", "min"),
+        ic50_max=("ic50_nm", "max"),
+        ic50_mean=("ic50_nm", "mean"),
+        n_assays=("ic50_nm", "count"),
+        mol=("mol", "first"),
+    )
+)
+agg_df["ic50_spread"] = agg_df["ic50_max"] - agg_df["ic50_min"]
+curated_mols = agg_df[agg_df["ic50_spread"] <= MAX_IC50_SPREAD_NM].copy()
+curated_mols["pIC50"] = 9.0 - np.log10(curated_mols["ic50_mean"])
+
+print(f"      Curated unique compounds after conflict filtering: {len(curated_mols)}")
+print(curated_mols["pIC50"].describe().round(3))
+
+# ==============================================================================
+# 4. FEATURE ENGINEERING (DESCRIPTORS + MORGAN COUNTS + MACCS KEYS)
+# ==============================================================================
+print("[3/5] Computing RDKit descriptors, Morgan count fingerprints & MACCS keys...")
+morgan_gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=1024)
+
+desc_names = [
+    "MolWt", "HeavyAtomCount", "MolLogP", "TPSA", "NumHDonors",
+    "NumHAcceptors", "NumRotatableBonds", "RingCount",
+    "NumAromaticRings", "NumAliphaticRings", "FractionCSP3"
+]
+
+rows = []
+for _, r in curated_mols.iterrows():
+    mol = r["mol"]
+    morgan_counts = morgan_gen.GetCountFingerprintAsNumPy(mol).astype(np.float32)
+    maccs_bits = np.array(MACCSkeys.GenMACCSKeys(mol), dtype=np.float32)
+
+    feat = {
+        "canonical_smiles": r["canonical_smiles"],
+        "pIC50": float(r["pIC50"]),
+        "active": int(r["pIC50"] >= PIC50_ACTIVE_CUTOFF),
+        "MolWt": Descriptors.MolWt(mol),
+        "HeavyAtomCount": Descriptors.HeavyAtomCount(mol),
+        "MolLogP": Descriptors.MolLogP(mol),
+        "TPSA": Descriptors.TPSA(mol),
+        "NumHDonors": Descriptors.NumHDonors(mol),
+        "NumHAcceptors": Descriptors.NumHAcceptors(mol),
+        "NumRotatableBonds": Descriptors.NumRotatableBonds(mol),
+        "RingCount": Descriptors.RingCount(mol),
+        "NumAromaticRings": Descriptors.NumAromaticRings(mol),
+        "NumAliphaticRings": Descriptors.NumAliphaticRings(mol),
+        "FractionCSP3": Descriptors.FractionCSP3(mol),
+    }
+    for i, val in enumerate(morgan_counts):
+        feat[f"MorganC2_{i}"] = float(val)
+    for i, bit in enumerate(maccs_bits):
+        feat[f"MACCS_{i}"] = float(bit)
+    rows.append(feat)
+
+full_df = pd.DataFrame(rows)
+full_df.to_csv(CURATED_CSV, index=False)
+
+fp_cols = [c for c in full_df.columns if c.startswith("MorganC2_") or c.startswith("MACCS_")]
+X_desc_all = full_df[desc_names].to_numpy(dtype=np.float32)
+X_fp_all = full_df[fp_cols].to_numpy(dtype=np.float32)
+y_all = full_df["pIC50"].to_numpy(dtype=np.float32)
+
+# Stratified 80/20 Train_Val vs Independent Test Split BEFORE scaling (zero leakage)
+bins = pd.qcut(y_all, q=10, labels=False, duplicates="drop")
+idx_all = np.arange(len(full_df))
+idx_tr_val, idx_test = train_test_split(idx_all, test_size=0.20, random_state=SEED, stratify=bins)
+
+scaler = RobustScaler()
+X_desc_tr_val = scaler.fit_transform(X_desc_all[idx_tr_val])
+X_desc_test = scaler.transform(X_desc_all[idx_test])
+
+X_tr_val = np.hstack([X_desc_tr_val, X_fp_all[idx_tr_val]])
+X_test = np.hstack([X_desc_test, X_fp_all[idx_test]])
+y_tr_val = y_all[idx_tr_val]
+y_test = y_all[idx_test]
+
+print(f"      Total features: {X_tr_val.shape[1]} | Train_Val: {len(y_tr_val)} | Test: {len(y_test)}")
+
+# ==============================================================================
+# 5. MODEL BUILDERS, 10-FOLD CV FOR ALL MODELS & TEST BENCHMARKING
+# ==============================================================================
+gb_name = "LightGBM" if HAS_LGB else "HistGradientBoosting"
+
+def build_gb_model():
+    if HAS_LGB:
+        return lgb.LGBMRegressor(
+            n_estimators=800, learning_rate=0.03, num_leaves=31,
+            subsample_for_bin=50000, colsample_bytree=0.7, subsample=0.8,
+            reg_alpha=0.5, reg_lambda=1.0, random_state=SEED, n_jobs=4, verbose=-1
+        )
+    return HistGradientBoostingRegressor(
+        max_iter=600, learning_rate=0.04, max_leaf_nodes=31,
+        min_samples_leaf=15, l2_regularization=1.0, random_state=SEED
+    )
+
+def build_rf_model():
+    return RandomForestRegressor(
+        n_estimators=400, max_depth=25, min_samples_leaf=2, max_features="sqrt",
+        n_jobs=4, random_state=SEED
+    )
+
+class PTP1BFinestDNN(nn.Module):
+    def __init__(self, in_dim):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, 1024),
+            nn.BatchNorm1d(1024),
+            nn.SiLU(),
+            nn.Dropout(0.35),
+            nn.Linear(1024, 512),
+            nn.BatchNorm1d(512),
+            nn.SiLU(),
+            nn.Dropout(0.30),
+            nn.Linear(512, 128),
+            nn.SiLU(),
+            nn.Linear(128, 1)
+        )
+    def forward(self, x):
+        return self.net(x).squeeze(-1)
+
+def fit_and_predict_dnn(X_fit, y_fit, X_pred_target, epochs=120, batch_size=64, patience=15, seed=SEED):
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    if len(y_fit) >= 20:
+        try:
+            bins_inner = pd.qcut(y_fit, q=10, labels=False, duplicates="drop")
+            x_t, x_v, y_t, y_v = train_test_split(X_fit, y_fit, test_size=0.15, random_state=seed, stratify=bins_inner)
+        except ValueError:
+            x_t, x_v, y_t, y_v = train_test_split(X_fit, y_fit, test_size=0.15, random_state=seed)
+    else:
+        x_t, x_v, y_t, y_v = X_fit, X_fit, y_fit, y_fit
+
+    model = PTP1BFinestDNN(X_fit.shape[1]).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=2e-3)
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min", factor=0.5, patience=6)
+    loss_fn = nn.HuberLoss(delta=1.0)
+
+    loader = DataLoader(TensorDataset(torch.tensor(x_t), torch.tensor(y_t)), batch_size=batch_size, shuffle=True)
+    vx = torch.tensor(x_v).to(device)
+    vy = torch.tensor(y_v).to(device)
+
+    best_loss = float("inf")
+    best_weights = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+    wait = 0
+
+    for _ in range(1, epochs + 1):
+        model.train()
+        for bx, by in loader:
+            bx, by = bx.to(device), by.to(device)
+            opt.zero_grad()
+            loss = loss_fn(model(bx), by)
+            loss.backward()
+            opt.step()
+
+        model.eval()
+        with torch.no_grad():
+            vloss = loss_fn(model(vx), vy).item()
+        sched.step(vloss)
+
+        if vloss < best_loss - 1e-4:
+            best_loss = vloss
+            best_weights = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+            wait = 0
+        else:
+            wait += 1
+            if wait >= patience:
+                break
+
+    model.load_state_dict({k: v.to(device) for k, v in best_weights.items()})
+    model.eval()
+    with torch.no_grad():
+        preds = model(torch.tensor(X_pred_target).to(device)).cpu().numpy()
+    return model, preds
+
+print("\n[4/5] Running 10-fold cross-validation across ALL models...")
+kf = KFold(n_splits=10, shuffle=True, random_state=SEED)
+
+model_names = [gb_name, "Random Forest", "PyTorch DNN", "Weighted Ensemble"]
+cv_metrics = {m: {"r2": [], "mae": [], "rmse": []} for m in model_names}
+
+for fold_idx, (f_tr, f_va) in enumerate(kf.split(X_tr_val), start=1):
+    X_f_tr, y_f_tr = X_tr_val[f_tr], y_tr_val[f_tr]
+    X_f_va, y_f_va = X_tr_val[f_va], y_tr_val[f_va]
+
+    gb_cv = build_gb_model()
+    gb_cv.fit(X_f_tr, y_f_tr)
+    p_gb_va = gb_cv.predict(X_f_va)
+
+    rf_cv = build_rf_model()
+    rf_cv.fit(X_f_tr, y_f_tr)
+    p_rf_va = rf_cv.predict(X_f_va)
+
+    _, p_dnn_va = fit_and_predict_dnn(X_f_tr, y_f_tr, X_f_va, seed=SEED + fold_idx)
+    p_ens_va = 0.50 * p_gb_va + 0.30 * p_rf_va + 0.20 * p_dnn_va
+
+    fold_preds = {
+        gb_name: p_gb_va,
+        "Random Forest": p_rf_va,
+        "PyTorch DNN": p_dnn_va,
+        "Weighted Ensemble": p_ens_va,
+    }
+    for m_name, p_va in fold_preds.items():
+        cv_metrics[m_name]["r2"].append(r2_score(y_f_va, p_va))
+        cv_metrics[m_name]["mae"].append(mean_absolute_error(y_f_va, p_va))
+        cv_metrics[m_name]["rmse"].append(root_mean_squared_error(y_f_va, p_va))
+
+    print(
+        f"  Fold {fold_idx:02d}/10 -> "
+        f"{gb_name} R2: {cv_metrics[gb_name]['r2'][-1]:.4f} | "
+        f"RF R2: {cv_metrics['Random Forest']['r2'][-1]:.4f} | "
+        f"DNN R2: {cv_metrics['PyTorch DNN']['r2'][-1]:.4f} | "
+        f"Ensemble R2: {cv_metrics['Weighted Ensemble']['r2'][-1]:.4f}"
+    )
+
+print("\n=== 10-Fold Cross-Validation Summary (Train_Val) ===")
+for m_name in model_names:
+    r2_m, r2_s = np.mean(cv_metrics[m_name]["r2"]), np.std(cv_metrics[m_name]["r2"])
+    mae_m, mae_s = np.mean(cv_metrics[m_name]["mae"]), np.std(cv_metrics[m_name]["mae"])
+    rmse_m, rmse_s = np.mean(cv_metrics[m_name]["rmse"]), np.std(cv_metrics[m_name]["rmse"])
+    print(f"  {m_name:18s} -> CV R2: {r2_m:.4f} ± {r2_s:.4f} | CV MAE: {mae_m:.4f} ± {mae_s:.4f} | CV RMSE: {rmse_m:.4f} ± {rmse_s:.4f}")
+
+print("\nFitting final models on full Train_Val and evaluating on held-out Test set...")
+
+def report_metrics(label, y_tr, p_tr, y_te, p_te):
+    tr_r2, tr_mae, tr_rmse = r2_score(y_tr, p_tr), mean_absolute_error(y_tr, p_tr), root_mean_squared_error(y_tr, p_tr)
+    te_r2, te_mae, te_rmse = r2_score(y_te, p_te), mean_absolute_error(y_te, p_te), root_mean_squared_error(y_te, p_te)
+    print(f"=== {label} ===")
+    print(f"  Train -> R2: {tr_r2:.4f} | MAE: {tr_mae:.4f} | RMSE: {tr_rmse:.4f}")
+    print(f"  Test  -> R2: {te_r2:.4f} | MAE: {te_mae:.4f} | RMSE: {te_rmse:.4f}\n")
+    return te_r2, p_tr, p_te
+
+gb_model = build_gb_model()
+gb_model.fit(X_tr_val, y_tr_val)
+gb_r2, gb_tr_p, gb_te_p = report_metrics(gb_name, y_tr_val, gb_model.predict(X_tr_val), y_test, gb_model.predict(X_test))
+
+rf_model = build_rf_model()
+rf_model.fit(X_tr_val, y_tr_val)
+rf_r2, rf_tr_p, rf_te_p = report_metrics("Random Forest", y_tr_val, rf_model.predict(X_tr_val), y_test, rf_model.predict(X_test))
+
+X_both = np.vstack([X_tr_val, X_test])
+dnn_model, p_both = fit_and_predict_dnn(X_tr_val, y_tr_val, X_both, seed=SEED)
+dnn_tr_p = p_both[:len(X_tr_val)]
+dnn_te_p = p_both[len(X_tr_val):]
+torch.save(dnn_model.state_dict(), MODEL_OUT)
+dnn_r2, dnn_tr_p, dnn_te_p = report_metrics("PyTorch DNN", y_tr_val, dnn_tr_p, y_test, dnn_te_p)
+
+ens_tr_p = 0.50 * gb_tr_p + 0.30 * rf_tr_p + 0.20 * dnn_tr_p
+ens_te_p = 0.50 * gb_te_p + 0.30 * rf_te_p + 0.20 * dnn_te_p
+ens_r2, ens_tr_p, ens_te_p = report_metrics("Weighted Ensemble", y_tr_val, ens_tr_p, y_test, ens_te_p)
+
+# ==============================================================================
+# 6. PLOT PUBLICATION-READY TRAIN / TEST PARITY FIGURE FOR BEST MODEL
+# ==============================================================================
+candidates = [
+    (gb_r2, gb_name, gb_tr_p, gb_te_p),
+    (rf_r2, "Random Forest", rf_tr_p, rf_te_p),
+    (dnn_r2, "PyTorch DNN", dnn_tr_p, dnn_te_p),
+    (ens_r2, "Weighted Ensemble", ens_tr_p, ens_te_p),
+]
+best_r2, best_name, best_tr_p, best_te_p = max(candidates, key=lambda x: x[0])
+print(f"[5/5] Best Test Model: {best_name} (Test R2 = {best_r2:.4f}) -> Saving '{PARITY_PNG}'...")
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 5), dpi=300)
+panels = [
+    (axes[0], "(a)", "Train", y_tr_val, best_tr_p, "#6BAED6", "#2171B5"),
+    (axes[1], "(b)", "Test", y_test, best_te_p, "#FC9272", "#CB181D"),
+]
+
+lims = [3.5, 10.0]
+for ax, tag, title, y_true, y_pred, pt_color, line_color in panels:
+    ax.scatter(y_true, y_pred, s=22, alpha=0.72, color=pt_color, edgecolors="#333333", linewidths=0.35)
+    ax.plot(lims, lims, linestyle="--", linewidth=1.5, color=line_color)
+    ax.set_xlim(lims)
+    ax.set_ylim(lims)
+    ax.set_title(f"{title} ({best_name})", fontsize=12, fontweight="bold")
+    ax.set_xlabel(r"$\mathrm{pIC_{50}}$ (Experimental)", fontsize=11, fontweight="bold")
+    ax.set_ylabel(r"$\mathrm{pIC_{50}}$ (Predicted)", fontsize=11, fontweight="bold")
+    ax.text(
+        0.04, 0.95, tag, transform=ax.transAxes, fontsize=13,
+        fontweight="bold", va="top", ha="left"
+    )
+    metrics_txt = (
+        f"$R^2$ = {r2_score(y_true, y_pred):.3f}\n"
+        f"MAE = {mean_absolute_error(y_true, y_pred):.3f}\n"
+        f"RMSE = {root_mean_squared_error(y_true, y_pred):.3f}"
+    )
+    ax.text(
+        0.95, 0.06, metrics_txt, transform=ax.transAxes, fontsize=10,
+        fontweight="bold", va="bottom", ha="right",
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="white", edgecolor="#CCCCCC", alpha=0.9)
+    )
+
+plt.tight_layout()
+plt.savefig(PARITY_PNG, dpi=300)
+plt.close()
+print("Done!")
