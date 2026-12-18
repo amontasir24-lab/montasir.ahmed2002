@@ -11,7 +11,7 @@ TOP_SCAFFOLDS_CSV = "CHEMBL335_top_murcko_scaffolds.csv"
 CANDIDATE_SCAFFOLDS_CSV = "CHEMBL335_candidate_murcko_comparison.csv"
 OUT_GRID_PNG = "CHEMBL335_murcko_2x4_grid.png"
 
-# Order of candidate CIDs in the bottom row (matching your reference layout)
+# Order of candidate CIDs in the bottom row 
 CANDIDATE_ORDER = [537293, 575528, 795253, 6896117]
 
 CELL_W = 550
@@ -22,7 +22,7 @@ ROWS = 2
 DPI = 300
 
 # ==============================================================================
-# 2. LOAD YOUR CURRENT MURCKO TABLES
+# 2. LOAD CURRENT MURCKO TABLES
 # ==============================================================================
 if not os.path.exists(TOP_SCAFFOLDS_CSV) or not os.path.exists(CANDIDATE_SCAFFOLDS_CSV):
     raise FileNotFoundError(
