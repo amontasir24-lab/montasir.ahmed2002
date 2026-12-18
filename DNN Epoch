@@ -1,0 +1,236 @@
+import os
+os.environ["LOKY_MAX_CPU_COUNT"] = "4"
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+import torch
+import torch.nn as nn
+from torch.utils.data import TensorDataset, DataLoader
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import RobustScaler
+from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
+
+# ==============================================================================
+# 1. CONFIGURATION
+# ==============================================================================
+CURATED_CSV = "CHEMBL335_curated_dataset.csv"
+HISTORY_CSV = "CHEMBL335_dnn_epoch_metrics.csv"
+PLOT_PNG = "CHEMBL335_dnn_epoch_analysis.png"
+
+EPOCHS = 120
+BATCH_SIZE = 64
+PATIENCE = 15
+SEED = 42
+
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+
+desc_names = [
+    "MolWt", "HeavyAtomCount", "MolLogP", "TPSA", "NumHDonors",
+    "NumHAcceptors", "NumRotatableBonds", "RingCount",
+    "NumAromaticRings", "NumAliphaticRings", "FractionCSP3"
+]
+
+# ==============================================================================
+# 2. LOAD CURATED DATASET & LEAK-FREE SPLIT / SCALING
+# ==============================================================================
+if not os.path.exists(CURATED_CSV):
+    raise FileNotFoundError(f"'{CURATED_CSV}' not found. Run new1.py first.")
+
+df = pd.read_csv(CURATED_CSV)
+fp_cols = [c for c in df.columns if c.startswith("MorganC2_") or c.startswith("MACCS_")]
+
+X_desc_all = df[desc_names].to_numpy(dtype=np.float32)
+X_fp_all = df[fp_cols].to_numpy(dtype=np.float32)
+y_all = df["pIC50"].to_numpy(dtype=np.float32)
+
+bins_all = pd.qcut(y_all, q=10, labels=False, duplicates="drop")
+idx_all = np.arange(len(df))
+idx_tr_val, idx_test = train_test_split(
+    idx_all, test_size=0.20, random_state=SEED, stratify=bins_all
+)
+
+scaler = RobustScaler()
+X_desc_tr_val = scaler.fit_transform(X_desc_all[idx_tr_val])
+X_desc_test = scaler.transform(X_desc_all[idx_test])
+
+X_tr_val = np.hstack([X_desc_tr_val, X_fp_all[idx_tr_val]])
+X_test = np.hstack([X_desc_test, X_fp_all[idx_test]])
+
+y_tr_val = y_all[idx_tr_val]
+y_test = y_all[idx_test]
+
+bins_tv = pd.qcut(y_tr_val, q=10, labels=False, duplicates="drop")
+X_tr, X_va, y_tr, y_va = train_test_split(
+    X_tr_val, y_tr_val, test_size=0.15, random_state=SEED, stratify=bins_tv
+)
+
+# ==============================================================================
+# 3. DEFINE CURRENT PYTORCH DNN (1024 -> 512 -> 128 -> 1)
+# ==============================================================================
+class PTP1BFinestDNN(nn.Module):
+    def __init__(self, in_dim: int):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, 1024),
+            nn.BatchNorm1d(1024),
+            nn.SiLU(),
+            nn.Dropout(0.35),
+            nn.Linear(1024, 512),
+            nn.BatchNorm1d(512),
+            nn.SiLU(),
+            nn.Dropout(0.30),
+            nn.Linear(512, 128),
+            nn.SiLU(),
+            nn.Linear(128, 1)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x).squeeze(-1)
+
+def compute_regression_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    mse = float(mean_squared_error(y_true, y_pred))
+    rmse = float(np.sqrt(mse))
+    mae = float(mean_absolute_error(y_true, y_pred))
+    r2 = float(r2_score(y_true, y_pred))
+    return {"R2": r2, "MSE": mse, "RMSE": rmse, "MAE": mae}
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+model = PTP1BFinestDNN(X_tr_val.shape[1]).to(device)
+
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=2e-3)
+scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+    optimizer, mode="min", factor=0.5, patience=6
+)
+criterion = nn.HuberLoss(delta=1.0)
+
+train_loader = DataLoader(
+    TensorDataset(torch.tensor(X_tr), torch.tensor(y_tr)),
+    batch_size=BATCH_SIZE,
+    shuffle=True
+)
+X_va_t = torch.tensor(X_va, dtype=torch.float32).to(device)
+X_test_t = torch.tensor(X_test, dtype=torch.float32).to(device)
+
+# ==============================================================================
+# 4. TRAIN & TRACK R2, MSE, RMSE, MAE PER EPOCH
+# ==============================================================================
+history = []
+best_val_loss = float("inf")
+best_weights = None
+best_epoch = 0
+wait = 0
+
+for epoch in range(1, EPOCHS + 1):
+    model.train()
+    for bx, by in train_loader:
+        bx, by = bx.to(device), by.to(device)
+        optimizer.zero_grad()
+        loss = criterion(model(bx), by)
+        loss.backward()
+        optimizer.step()
+
+    model.eval()
+    with torch.no_grad():
+        val_preds = model(X_va_t).cpu().numpy()
+        val_loss_tensor = criterion(model(X_va_t), torch.tensor(y_va, dtype=torch.float32).to(device))
+        val_loss = float(val_loss_tensor.item())
+
+        test_preds = model(X_test_t).cpu().numpy()
+
+    scheduler.step(val_loss)
+
+    val_m = compute_regression_metrics(y_va, val_preds)
+    test_m = compute_regression_metrics(y_test, test_preds)
+
+    history.append({
+        "Epoch": epoch,
+        "Val_Loss": val_loss,
+        "Val_R2": val_m["R2"],
+        "Val_MSE": val_m["MSE"],
+        "Val_RMSE": val_m["RMSE"],
+        "Val_MAE": val_m["MAE"],
+        "Test_R2": test_m["R2"],
+        "Test_MSE": test_m["MSE"],
+        "Test_RMSE": test_m["RMSE"],
+        "Test_MAE": test_m["MAE"],
+    })
+
+    if val_loss < best_val_loss - 1e-4:
+        best_val_loss = val_loss
+        best_epoch = epoch
+        best_weights = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+        wait = 0
+    else:
+        wait += 1
+        if wait >= PATIENCE:
+            print(f"Early stopping triggered at Epoch {epoch} (best Val_Loss at Epoch {best_epoch}).")
+            break
+
+hist_df = pd.DataFrame(history)
+hist_df.to_csv(HISTORY_CSV, index=False)
+
+# Restore best checkpoint and report held-out Test metrics
+if best_weights is not None:
+    model.load_state_dict({k: v.to(device) for k, v in best_weights.items()})
+model.eval()
+with torch.no_grad():
+    final_test_preds = model(X_test_t).cpu().numpy()
+final_test_m = compute_regression_metrics(y_test, final_test_preds)
+
+best_row = hist_df.loc[hist_df["Epoch"] == best_epoch].iloc[0]
+last_row = hist_df.iloc[-1]
+
+print("\n=== Current PyTorch DNN Epoch Analysis Summary ===")
+print(f"Total epochs run : {len(hist_df)} | Best Val_Loss Epoch: {best_epoch}")
+print(
+    f"Best Epoch ({best_epoch}) -> Val R2: {best_row['Val_R2']:.4f}, "
+    f"Val MSE: {best_row['Val_MSE']:.4f}, Val RMSE: {best_row['Val_RMSE']:.4f}, Val MAE: {best_row['Val_MAE']:.4f}"
+)
+print(
+    f"Last Epoch ({int(last_row['Epoch'])}) -> Val R2: {last_row['Val_R2']:.4f}, "
+    f"Val MSE: {last_row['Val_MSE']:.4f}, Val RMSE: {last_row['Val_RMSE']:.4f}, Val MAE: {last_row['Val_MAE']:.4f}"
+)
+print(
+    f"Restored Best Checkpoint on Held-Out Test (n={len(y_test)}) -> "
+    f"Test R2: {final_test_m['R2']:.4f}, Test MSE: {final_test_m['MSE']:.4f}, "
+    f"Test RMSE: {final_test_m['RMSE']:.4f}, Test MAE: {final_test_m['MAE']:.4f}"
+)
+print(f"Saved epoch history to '{HISTORY_CSV}'.")
+
+# ==============================================================================
+# 5. PLOT 2x2 LIGHT-THEMED METRIC CURVES (R2, MSE, RMSE, MAE vs. EPOCHS)
+# ==============================================================================
+plt.style.use("default")
+fig, axes = plt.subplots(2, 2, figsize=(11, 8.5), dpi=300)
+fig.patch.set_facecolor("white")
+
+panels = [
+    ("Val_R2", "Test_R2", "$R^2$", "Validation & Test $R^2$ Across Epochs"),
+    ("Val_MSE", "Test_MSE", "MSE", "Validation & Test MSE Across Epochs"),
+    ("Val_RMSE", "Test_RMSE", "RMSE", "Validation & Test RMSE Across Epochs"),
+    ("Val_MAE", "Test_MAE", "MAE", "Validation & Test MAE Across Epochs"),
+]
+
+for ax, (v_col, t_col, ylabel, title) in zip(axes.flat, panels):
+    ax.set_facecolor("white")
+    ax.plot(hist_df["Epoch"], hist_df[v_col], color="#1f77b4", linewidth=2.0, label="Validation")
+    ax.plot(hist_df["Epoch"], hist_df[t_col], color="#d95f02", linewidth=1.8, linestyle="--", label="Held-Out Test")
+    ax.axvline(best_epoch, color="#666666", linestyle=":", linewidth=1.2, label=f"Best Epoch ({best_epoch})")
+    ax.set_title(title, fontsize=11, fontweight="bold", color="#111111")
+    ax.set_xlabel("Epochs", fontsize=10, fontweight="bold", color="#111111")
+    ax.set_ylabel(ylabel, fontsize=10, fontweight="bold", color="#111111")
+    ax.grid(True, linestyle="--", alpha=0.35, color="#cccccc")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(frameon=True, facecolor="white", edgecolor="#dddddd", fontsize=8.5)
+
+plt.tight_layout()
+plt.savefig(PLOT_PNG, dpi=300, facecolor="white")
+plt.close(fig)
+print(f"Saved 2x2 metric plot to '{PLOT_PNG}'.")
