@@ -1,0 +1,105 @@
+import os
+import pandas as pd
+from rdkit import Chem
+from rdkit.Chem import Draw, rdDepictor
+from PIL import Image, ImageDraw, ImageFont
+
+# ==============================================================================
+# 1. CONFIGURATION
+# ==============================================================================
+TOP_SCAFFOLDS_CSV = "CHEMBL335_top_murcko_scaffolds.csv"
+CANDIDATE_SCAFFOLDS_CSV = "CHEMBL335_candidate_murcko_comparison.csv"
+OUT_GRID_PNG = "CHEMBL335_murcko_2x4_grid.png"
+
+# Order of candidate CIDs in the bottom row (matching your reference layout)
+CANDIDATE_ORDER = [537293, 575528, 795253, 6896117]
+
+CELL_W = 550
+CELL_H = 380
+LABEL_PAD = 95
+COLS = 4
+ROWS = 2
+DPI = 300
+
+# ==============================================================================
+# 2. LOAD YOUR CURRENT MURCKO TABLES
+# ==============================================================================
+if not os.path.exists(TOP_SCAFFOLDS_CSV) or not os.path.exists(CANDIDATE_SCAFFOLDS_CSV):
+    raise FileNotFoundError(
+        "Required CSVs not found. Run Murcko.py first to generate "
+        f"'{TOP_SCAFFOLDS_CSV}' and '{CANDIDATE_SCAFFOLDS_CSV}'."
+    )
+
+top_df = pd.read_csv(TOP_SCAFFOLDS_CSV)
+cand_df = pd.read_csv(CANDIDATE_SCAFFOLDS_CSV)
+
+items = []
+
+# Top row: Top 4 Murcko Scaffolds from your current curated CHEMBL335 dataset
+for rank_idx in range(4):
+    row = top_df.iloc[rank_idx]
+    smi = str(row["murcko_scaffold"])
+    count = int(row["Count"])
+    items.append((smi, f"ChEMBL Rank {rank_idx + 1}\n(n={count})"))
+
+# Bottom row: Candidate Murcko Scaffolds
+cand_lookup = cand_df.set_index("CID")
+for cid in CANDIDATE_ORDER:
+    if cid not in cand_lookup.index:
+        raise ValueError(f"CID {cid} not found in '{CANDIDATE_SCAFFOLDS_CSV}'.")
+    smi = str(cand_lookup.loc[cid, "Murcko_Scaffold"])
+    items.append((smi, f"CID: {cid} Scaffold"))
+
+# ==============================================================================
+# 3. RENDER 2D STRUCTURES ON CLEAN WHITE BACKGROUND
+# ==============================================================================
+def render_mol_cell(smiles: str, width: int, height: int) -> Image.Image:
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return Image.new("RGB", (width, height), "white")
+    rdDepictor.Compute2DCoords(mol)
+    drawer = Draw.MolDraw2DCairo(width, height)
+    opts = drawer.drawOptions()
+    opts.bondLineWidth = 2.2
+    opts.padding = 0.14
+    opts.clearBackground = True
+    drawer.DrawMolecule(mol)
+    drawer.FinishDrawing()
+    from io import BytesIO
+    return Image.open(BytesIO(drawer.GetDrawingText())).convert("RGB")
+
+try:
+    font = ImageFont.truetype("arial.ttf", 26)
+except OSError:
+    font = ImageFont.load_default()
+
+canvas_w = COLS * CELL_W
+canvas_h = ROWS * (CELL_H + LABEL_PAD)
+canvas = Image.new("RGB", (canvas_w, canvas_h), "white")
+draw = ImageDraw.Draw(canvas)
+
+for idx, (smi, label) in enumerate(items):
+    r = idx // COLS
+    c = idx % COLS
+    x0 = c * CELL_W
+    y0 = r * (CELL_H + LABEL_PAD)
+
+    mol_img = render_mol_cell(smi, CELL_W, CELL_H)
+    canvas.paste(mol_img, (x0, y0))
+
+    lines = label.split("\n")
+    line_y = y0 + CELL_H + 8
+    for line in lines:
+        bbox = draw.textbbox((0, 0), line, font=font)
+        text_w = bbox[2] - bbox[0]
+        text_h = bbox[3] - bbox[1]
+        draw.text(
+            (x0 + (CELL_W - text_w) // 2, line_y),
+            line,
+            fill=(15, 15, 15),
+            font=font
+        )
+        line_y += text_h + 6
+
+canvas.save(OUT_GRID_PNG, dpi=(DPI, DPI))
+print(f"Saved 2x4 Murcko scaffold structure figure to '{OUT_GRID_PNG}'.")
