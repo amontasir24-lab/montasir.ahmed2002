@@ -1,1 +1,396 @@
+import os
+import MDAnalysis as mda
+from MDAnalysis.analysis import align
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.decomposition import PCA
+
+# ==================================================
+# 1. CONFIGURATION
+# ==================================================
+
+TOPOLOGY_FILE = "1t49_537293_simu00000.pdb"
+TRAJECTORY_FILE = "1t49_537293_simu.xtc"
+
+TEMPERATURE = 300  # Kelvin
+N_BINS = 50
+MAX_COMPONENTS = 100
+
+OUTPUT_NAME = "PCA_FEL_Analysis_537293_Calpha.png"
+
+# ==================================================
+# 2. LOAD TOPOLOGY AND TRAJECTORY
+# ==================================================
+
+print("=" * 65)
+print("PTP1B PCA AND FREE ENERGY LANDSCAPE ANALYSIS")
+print("C-alpha atoms only")
+print("=" * 65)
+
+if not os.path.exists(TOPOLOGY_FILE):
+    raise FileNotFoundError(
+        f"Topology file not found: {TOPOLOGY_FILE}"
+    )
+
+if not os.path.exists(TRAJECTORY_FILE):
+    raise FileNotFoundError(
+        f"Trajectory file not found: {TRAJECTORY_FILE}"
+    )
+
+print("\nLoading topology and XTC trajectory...")
+
+u = mda.Universe(
+    TOPOLOGY_FILE,
+    TRAJECTORY_FILE
+)
+
+print("Trajectory loaded successfully.")
+print("Total frames:", len(u.trajectory))
+print("Total atoms:", len(u.atoms))
+
+# ==================================================
+# 3. SELECT ONLY PROTEIN C-ALPHA ATOMS
+# ==================================================
+
+ca = u.select_atoms(
+    "protein and name CA"
+)
+
+if len(ca) < 2:
+    raise ValueError(
+        "Insufficient C-alpha atoms found."
+    )
+
+print("\nC-alpha selection completed.")
+print("Number of C-alpha atoms:", len(ca))
+print("Number of residues:", len(ca.residues))
+
+# ==================================================
+# 4. ALIGN USING ONLY C-ALPHA ATOMS
+# ==================================================
+
+print("\nAligning protein using C-alpha atoms...")
+
+alignment = align.AlignTraj(
+    u,
+    u,
+    select="protein and name CA",
+    in_memory=True
+)
+
+alignment.run()
+
+print("C-alpha alignment completed.")
+
+# ==================================================
+# 5. EXTRACT C-ALPHA COORDINATES
+# ==================================================
+
+print("\nExtracting C-alpha coordinates...")
+
+coords = np.array([
+    ca.positions.flatten().copy()
+    for ts in u.trajectory
+])
+
+print("Coordinate extraction completed.")
+print("Coordinate matrix shape:", coords.shape)
+
+# Expected dimensions:
+# Number of frames x (Number of C-alpha atoms x 3)
+
+# ==================================================
+# 6. PRINCIPAL COMPONENT ANALYSIS
+# ==================================================
+
+print("\nCalculating principal components...")
+
+n_components = min(
+    MAX_COMPONENTS,
+    coords.shape[0],
+    coords.shape[1]
+)
+
+if n_components < 2:
+    raise ValueError(
+        "At least two PCA components are required."
+    )
+
+pca = PCA(
+    n_components=n_components
+)
+
+pcs = pca.fit_transform(coords)
+
+# ==================================================
+# 7. EXPLAINED VARIANCE
+# ==================================================
+
+explained_variance = (
+    pca.explained_variance_ratio_ * 100
+)
+
+pc1_variance = explained_variance[0]
+pc2_variance = explained_variance[1]
+
+pc12_variance = (
+    pc1_variance + pc2_variance
+)
+
+cumulative_variance = np.cumsum(
+    explained_variance
+)
+
+print("\n" + "=" * 45)
+print("PCA VARIANCE RESULTS")
+print("=" * 45)
+
+print(f"PC1 variance: {pc1_variance:.2f}%")
+print(f"PC2 variance: {pc2_variance:.2f}%")
+
+print(
+    f"PC1 + PC2 variance: {pc12_variance:.2f}%"
+)
+
+print(
+    f"First {n_components} PCs cumulative variance: "
+    f"{cumulative_variance[-1]:.2f}%"
+)
+
+# ==================================================
+# 8. EXTRACT PC1 AND PC2
+# ==================================================
+
+pc1 = pcs[:, 0]
+pc2 = pcs[:, 1]
+
+# ==================================================
+# 9. FREE ENERGY LANDSCAPE CALCULATION
+# ==================================================
+
+print("\nCalculating free energy landscape...")
+
+hist, xedges, yedges = np.histogram2d(
+    pc1,
+    pc2,
+    bins=N_BINS
+)
+
+# Convert histogram counts into probabilities.
+P = hist / np.sum(hist)
+
+# Avoid assigning artificial energies to empty bins.
+deltaG = np.full(
+    P.shape,
+    np.nan,
+    dtype=float
+)
+
+occupied = P > 0
+
+R = 0.001987  # kcal mol-1 K-1
+
+Pmax = np.max(P)
+
+deltaG[occupied] = (
+    -R * TEMPERATURE *
+    np.log(P[occupied] / Pmax)
+)
+
+X, Y = np.meshgrid(
+    xedges[:-1],
+    yedges[:-1]
+)
+
+print("Free energy calculation completed.")
+
+# ==================================================
+# 10. GENERATE THREE-PANEL FIGURE
+# ==================================================
+
+print("\nGenerating publication-quality figure...")
+
+fig, axes = plt.subplots(
+    1,
+    3,
+    figsize=(18, 5.5),
+    dpi=300
+)
+
+# --------------------------------------------------
+# PANEL A: PCA SCATTER PLOT
+# --------------------------------------------------
+
+scatter = axes[0].scatter(
+    pc1,
+    pc2,
+    s=7,
+    c="#1f77b4",
+    alpha=0.65,
+    edgecolors="none"
+)
+
+axes[0].set_title(
+    "PCA Scatter Plot (CID: 537293)",
+    fontweight="bold"
+)
+
+axes[0].set_xlabel(
+    f"PC1 ({pc1_variance:.2f}%)"
+)
+
+axes[0].set_ylabel(
+    f"PC2 ({pc2_variance:.2f}%)"
+)
+
+axes[0].grid(
+    True,
+    linestyle="--",
+    alpha=0.4
+)
+
+# --------------------------------------------------
+# PANEL B: FREE ENERGY LANDSCAPE
+# --------------------------------------------------
+
+contour = axes[1].contourf(
+    X,
+    Y,
+    deltaG.T,
+    levels=20,
+    cmap="viridis"
+)
+
+cbar = fig.colorbar(
+    contour,
+    ax=axes[1]
+)
+
+cbar.set_label(
+    "Relative free energy (kcal/mol)",
+    fontweight="bold"
+)
+
+axes[1].set_title(
+    "Free Energy Landscape",
+    fontweight="bold"
+)
+
+axes[1].set_xlabel(
+    f"PC1 ({pc1_variance:.2f}%)"
+)
+
+axes[1].set_ylabel(
+    f"PC2 ({pc2_variance:.2f}%)"
+)
+
+# --------------------------------------------------
+# PANEL C: CUMULATIVE EXPLAINED VARIANCE
+# --------------------------------------------------
+
+axes[2].plot(
+    range(1, len(cumulative_variance) + 1),
+    cumulative_variance,
+    linewidth=2.5,
+    color="#1f77b4"
+)
+
+axes[2].set_title(
+    "Cumulative Explained Variance",
+    fontweight="bold"
+)
+
+axes[2].set_xlabel(
+    "Number of principal components"
+)
+
+axes[2].set_ylabel(
+    "Cumulative explained variance (%)"
+)
+
+axes[2].grid(
+    True,
+    linestyle="--",
+    alpha=0.4
+)
+
+# --------------------------------------------------
+# FINAL FIGURE SETTINGS
+# --------------------------------------------------
+
+fig.suptitle(
+    "C-alpha Based PCA and Free Energy Analysis "
+    "of PTP1B–CID 537293",
+    fontsize=14,
+    fontweight="bold"
+)
+
+plt.tight_layout()
+
+plt.savefig(
+    OUTPUT_NAME,
+    dpi=600,
+    bbox_inches="tight"
+)
+
+plt.show()
+
+# ==================================================
+# 11. SAVE PCA RESULTS
+# ==================================================
+
+results_file = (
+    "PCA_Variance_Results_537293_Calpha.csv"
+)
+
+import pandas as pd
+
+variance_df = pd.DataFrame({
+    "Principal_Component": np.arange(
+        1,
+        len(explained_variance) + 1
+    ),
+    "Explained_Variance_Percent": explained_variance,
+    "Cumulative_Variance_Percent": cumulative_variance
+})
+
+variance_df.to_csv(
+    results_file,
+    index=False
+)
+
+# Save PC1-PC2 projection coordinates.
+projection_df = pd.DataFrame({
+    "PC1": pc1,
+    "PC2": pc2
+})
+
+projection_df.to_csv(
+    "PCA_Projection_537293_Calpha.csv",
+    index=False
+)
+
+# ==================================================
+# 12. COMPLETION
+# ==================================================
+
+print("\n" + "=" * 65)
+print("PCA ANALYSIS COMPLETED SUCCESSFULLY")
+print("=" * 65)
+
+print("\nAnalysis type: C-alpha only")
+print("C-alpha atoms:", len(ca))
+print("Trajectory frames:", len(u.trajectory))
+
+print("\nFinal variance:")
+print(f"PC1: {pc1_variance:.2f}%")
+print(f"PC2: {pc2_variance:.2f}%")
+print(f"PC1 + PC2: {pc12_variance:.2f}%")
+
+print("\nFiles saved:")
+print(OUTPUT_NAME)
+print(results_file)
+print("PCA_Projection_537293_Calpha.csv")
+
+print("\nAll analyses completed.")
 
